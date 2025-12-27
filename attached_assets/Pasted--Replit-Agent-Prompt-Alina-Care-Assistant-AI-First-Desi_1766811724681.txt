@@ -1,0 +1,1509 @@
+# Replit Agent Prompt: Alina Care Assistant
+## AI-First Design with Full Context Window
+
+---
+
+## What You're Building
+
+An **AI-powered care coordination assistant** for a family managing their special needs daughter's care. The system monitors Gmail for care-related emails, uses AI to deeply understand everything in context, sends intelligent SMS alerts, and lets the mother (Patty) text back to ask questions or teach it new information.
+
+**The key insight:** Google's Gemini 2.5 Pro has a 1 million token context window. That's enough to hold 6-12 months of emails. Instead of complex retrieval systems, we feed the AI *everything* on every request. It sees the full picture and reasons across the complete history.
+
+---
+
+## Tech Stack
+
+- **Runtime:** Node.js 20+
+- **Framework:** Express.js
+- **Database:** SQLite (better-sqlite3) - stores emails, people, context, conversations
+- **AI:** Google Gemini 2.5 Pro (gemini-2.5-pro-preview-06-05) - 1M token context
+- **Email:** Gmail API with OAuth 2.0
+- **SMS:** Twilio (send alerts + receive commands)
+- **Scheduler:** node-cron
+
+---
+
+## Core Architecture
+
+```
+┌───────────────────────────────────────────────────────────────────────┐
+│                       ALINA CARE ASSISTANT                             │
+│                    (Full Context AI Architecture)                      │
+├───────────────────────────────────────────────────────────────────────┤
+│                                                                        │
+│   ┌─────────────┐     ┌─────────────┐     ┌─────────────┐            │
+│   │   GMAIL     │     │   SQLITE    │     │   TWILIO    │            │
+│   │   POLLER    │────▶│  DATABASE   │◀────│   GATEWAY   │            │
+│   └─────────────┘     └──────┬──────┘     └─────────────┘            │
+│                              │                                        │
+│         Stores ALL           │         SMS in/out                     │
+│         email content        │                                        │
+│                              ▼                                        │
+│   ┌───────────────────────────────────────────────────────────────┐  │
+│   │                  CONTEXT BUILDER                               │  │
+│   │                                                                │  │
+│   │  On every AI request, assembles:                              │  │
+│   │  • ALL stored emails (full content, 6+ months)                │  │
+│   │  • ALL known people (names, roles, organizations)             │  │
+│   │  • ALL care context (budget, hours, providers, school)        │  │
+│   │  • ALL open issues being tracked                              │  │
+│   │  • Recent SMS conversation history                            │  │
+│   │                                                                │  │
+│   │  Output: Single massive context document (~500K-800K tokens)  │  │
+│   └───────────────────────────────────────────────────────────────┘  │
+│                              │                                        │
+│                              ▼                                        │
+│   ┌───────────────────────────────────────────────────────────────┐  │
+│   │               GEMINI 2.5 PRO (1M Context Window)               │  │
+│   │                                                                │  │
+│   │  Sees EVERYTHING. Can reason across complete history:         │  │
+│   │                                                                │  │
+│   │  • "This is the 4th email about authorization - started       │  │
+│   │     Dec 12, blocker was portal codes, now resolved"           │  │
+│   │  • "New person Jennifer - appears to be coordinator at        │  │
+│   │     NewProvider based on signature, recommend adding"         │  │
+│   │  • "ACE FMS usually responds in 48hrs, it's been 5 days"     │  │
+│   │  • "They said 36 hours in October, but this says 30 -        │  │
+│   │     possible discrepancy to clarify"                          │  │
+│   └───────────────────────────────────────────────────────────────┘  │
+│                              │                                        │
+│                              ▼                                        │
+│   ┌───────────────────────────────────────────────────────────────┐  │
+│   │                    OUTPUT HANDLERS                             │  │
+│   │                                                                │  │
+│   │  • SMS alerts (intelligent, contextual summaries)             │  │
+│   │  • Answers to Patty's questions                               │  │
+│   │  • Memory updates (new people, facts, instructions)           │  │
+│   │  • Issue tracking updates                                     │  │
+│   └───────────────────────────────────────────────────────────────┘  │
+│                                                                        │
+└───────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## File Structure
+
+```
+/
+├── package.json
+├── .env.example
+├── src/
+│   ├── index.js              # Express server + cron setup
+│   ├── config.js             # Environment variables
+│   │
+│   ├── db/
+│   │   ├── database.js       # SQLite setup and queries
+│   │   ├── schema.sql        # All table definitions
+│   │   └── seed.js           # Initial people, context, instructions
+│   │
+│   ├── services/
+│   │   ├── gmail.js          # Gmail API (OAuth, fetch, mark read)
+│   │   ├── gemini.js         # Gemini API wrapper
+│   │   └── twilio.js         # SMS send/receive
+│   │
+│   ├── core/
+│   │   ├── contextBuilder.js # Assembles full context for AI
+│   │   ├── emailProcessor.js # Handles new emails
+│   │   ├── smsHandler.js     # Handles inbound SMS
+│   │   └── prompts.js        # All AI prompt templates
+│   │
+│   └── utils/
+│       └── logger.js         # Simple logging
+│
+├── routes/
+│   ├── webhooks.js           # Twilio SMS webhook
+│   └── oauth.js              # Google OAuth flow
+│
+└── data/
+    └── aca.db                # SQLite database file
+```
+
+---
+
+## Database Schema
+
+```sql
+-- ============================================
+-- EMAILS: Store complete email content
+-- ============================================
+CREATE TABLE IF NOT EXISTS emails (
+  id TEXT PRIMARY KEY,                    -- Gmail message ID
+  thread_id TEXT NOT NULL,
+  from_email TEXT,
+  from_name TEXT,
+  to_email TEXT,
+  subject TEXT,
+  body TEXT,                              -- Full email body (this is key!)
+  snippet TEXT,                           -- Gmail's preview snippet
+  date TEXT,                              -- Email date
+  is_relevant INTEGER DEFAULT 1,          -- AI determined relevance
+  ai_summary TEXT,                        -- AI generated summary
+  ai_category TEXT,                       -- authorization, scheduling, etc.
+  ai_urgency TEXT,                        -- high, medium, low
+  processed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  sms_sent INTEGER DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_emails_thread ON emails(thread_id);
+CREATE INDEX idx_emails_from ON emails(from_email);
+CREATE INDEX idx_emails_date ON emails(date);
+
+-- ============================================
+-- PEOPLE: Known contacts in Alina's care network
+-- ============================================
+CREATE TABLE IF NOT EXISTS people (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  email TEXT,
+  email_domain TEXT,                      -- For matching @domain.com
+  role TEXT,
+  organization TEXT,
+  phone TEXT,
+  notes TEXT,
+  priority TEXT DEFAULT 'normal',         -- high, normal, low
+  is_active INTEGER DEFAULT 1,
+  created_via TEXT DEFAULT 'system',      -- system, sms, inferred
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ============================================
+-- CONTEXT: Facts about Alina's care situation
+-- ============================================
+CREATE TABLE IF NOT EXISTS context (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  category TEXT,                          -- care_plan, budget, schedule, school, medical
+  fact TEXT NOT NULL,
+  source TEXT,                            -- Where this came from
+  is_current INTEGER DEFAULT 1,
+  created_via TEXT DEFAULT 'system',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ============================================
+-- INSTRUCTIONS: Standing rules for the AI
+-- ============================================
+CREATE TABLE IF NOT EXISTS instructions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  rule TEXT NOT NULL,
+  reason TEXT,
+  is_active INTEGER DEFAULT 1,
+  created_via TEXT DEFAULT 'system',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ============================================
+-- OPEN_ISSUES: Ongoing matters being tracked
+-- ============================================
+CREATE TABLE IF NOT EXISTS open_issues (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  description TEXT,
+  category TEXT,                          -- authorization, scheduling, billing, school
+  status TEXT DEFAULT 'open',             -- open, waiting, resolved
+  opened_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  last_update_at DATETIME,
+  resolved_at DATETIME,
+  ai_notes TEXT,                          -- AI's understanding of the issue
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ============================================
+-- SMS_HISTORY: Conversation with Patty
+-- ============================================
+CREATE TABLE IF NOT EXISTS sms_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  direction TEXT NOT NULL,                -- inbound, outbound
+  phone TEXT NOT NULL,
+  body TEXT NOT NULL,
+  related_email_id TEXT,
+  intent TEXT,                            -- AI classified intent (for inbound)
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ============================================
+-- OAUTH_TOKENS: Gmail authentication
+-- ============================================
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+  id INTEGER PRIMARY KEY DEFAULT 1,
+  access_token TEXT,
+  refresh_token TEXT,
+  expiry_date INTEGER,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+---
+
+## Initial Seed Data
+
+```javascript
+// src/db/seed.js
+
+const seedData = {
+  people: [
+    {
+      name: 'Kristina Grubbs',
+      email: 'kristina@bdassessmentservices.com',
+      email_domain: 'bdassessmentservices.com',
+      role: 'BCBA, Clinical Lead',
+      organization: 'B&D Assessment Services',
+      notes: 'Primary clinical contact. Handles Year 2 spending plan, authorizations, care coordination. Offices in Calabasas and Modesto.',
+      priority: 'high',
+      created_via: 'system'
+    },
+    {
+      name: 'Jasmine Singh',
+      email_domain: 'acefms.com',
+      role: 'Coordinator',
+      organization: 'ACE FMS (Financial Management Service)',
+      notes: 'Handles funding, portal access, budget allocation, financial authorization for care services.',
+      priority: 'high',
+      created_via: 'system'
+    },
+    {
+      name: 'Savauna Lacey',
+      email: 'savauna.lacey@kyocare.com',
+      email_domain: 'kyocare.com',
+      role: 'M.A., BCBA, Behavior Analyst',
+      organization: 'Kyo Care',
+      phone: '(650) 746-8135 ext. 10008',
+      notes: 'Direct therapy provider. Works with Alina on behavior analysis and intervention.',
+      priority: 'high',
+      created_via: 'system'
+    },
+    {
+      name: 'Stephanie Barragan',
+      email: 'stephaniesjacob@natomasunified.org',
+      email_domain: 'natomasunified.org',
+      role: 'School District Coordinator',
+      organization: 'Natomas Unified School District',
+      notes: 'Handles Release of Information (ROI), school-side coordination, collaboration between care team and school.',
+      priority: 'high',
+      created_via: 'system'
+    }
+  ],
+
+  context: [
+    { category: 'family', fact: 'Alina is a special needs child receiving coordinated care services' },
+    { category: 'family', fact: 'Patty (nursevidales@gmail.com) is Alina\'s mother and primary care coordinator' },
+    { category: 'care_plan', fact: 'Alina is on a Year 2 Spending Plan for care services' },
+    { category: 'care_plan', fact: 'Target care hours: approximately 36 hours per month (varies by authorization)' },
+    { category: 'budget', fact: 'Budget: approximately $330 per week for care services' },
+    { category: 'services', fact: 'Services include: behavior therapy (ABA), physical therapy, respite care' },
+    { category: 'workflow', fact: 'B&D Assessment Services handles clinical coordination and BCBA services' },
+    { category: 'workflow', fact: 'ACE FMS handles funding, portal access, and financial management' },
+    { category: 'workflow', fact: 'Kyo Care provides direct behavior therapy services' },
+    { category: 'school', fact: 'Alina attends school in Natomas Unified School District' },
+    { category: 'school', fact: 'School coordination requires Release of Information (ROI) for collaboration with care providers' }
+  ],
+
+  instructions: [
+    { rule: 'Always flag emails from @bdassessmentservices.com as relevant - this is B&D Services, the primary clinical provider', reason: 'Clinical coordination is critical' },
+    { rule: 'Always flag emails from @acefms.com as relevant - this is ACE FMS, handles all funding', reason: 'Financial authorization affects all services' },
+    { rule: 'Always flag emails from @kyocare.com as relevant - this is Kyo Care, provides direct therapy', reason: 'Therapy updates are important' },
+    { rule: 'Always flag emails from @natomasunified.org as relevant - this is Alina\'s school district', reason: 'School coordination is part of care' },
+    { rule: 'Any email mentioning "Alina" by name should be flagged as potentially relevant', reason: 'Catch emails from new/unknown senders about Alina' },
+    { rule: 'Track authorization status changes as high priority', reason: 'Authorizations directly affect available care hours' },
+    { rule: 'Track any mentions of budget, hours, or spending plan changes', reason: 'Financial changes need immediate attention' },
+    { rule: 'When uncertain about relevance, err on the side of notifying Patty', reason: 'False negatives (missing important emails) are worse than false positives' }
+  ]
+};
+
+module.exports = { seedData };
+```
+
+---
+
+## The Context Builder (Core of AI-First Design)
+
+This is the most important file. It assembles EVERYTHING for the AI.
+
+```javascript
+// src/core/contextBuilder.js
+
+const db = require('../db/database');
+
+/**
+ * Builds a comprehensive context document containing ALL information
+ * the AI needs to reason about emails and answer questions.
+ *
+ * This is fed to Gemini's 1M token context window on every request.
+ */
+async function buildFullContext() {
+  // Get everything from database
+  const emails = db.getAllEmails();           // All stored emails, newest first
+  const people = db.getAllPeople();           // All known contacts
+  const context = db.getAllContext();         // All care context facts
+  const instructions = db.getActiveInstructions();  // Standing rules
+  const openIssues = db.getOpenIssues();      // Ongoing matters
+  const recentSms = db.getRecentSms(50);      // Last 50 SMS messages
+
+  // Build the context document
+  let contextDoc = `
+# ALINA CARE ASSISTANT - FULL KNOWLEDGE BASE
+Generated: ${new Date().toISOString()}
+
+You are an AI assistant helping Patty manage care coordination for her daughter Alina.
+You have access to the COMPLETE email history and all known information below.
+Use this full context to provide intelligent, contextual responses.
+
+---
+
+## SECTION 1: KNOWN PEOPLE IN ALINA'S CARE NETWORK
+
+${people.map(p => `
+### ${p.name}
+- **Email:** ${p.email || `Any @${p.email_domain}`}
+- **Role:** ${p.role || 'Unknown'}
+- **Organization:** ${p.organization || 'Unknown'}
+- **Priority:** ${p.priority}
+- **Notes:** ${p.notes || 'None'}
+`).join('\n')}
+
+---
+
+## SECTION 2: CARE CONTEXT & FACTS
+
+${Object.entries(groupBy(context, 'category')).map(([category, facts]) => `
+### ${category.toUpperCase()}
+${facts.map(f => `- ${f.fact}`).join('\n')}
+`).join('\n')}
+
+---
+
+## SECTION 3: STANDING INSTRUCTIONS
+
+These are rules Patty has established. Follow them when processing emails.
+
+${instructions.map((inst, i) => `${i + 1}. **${inst.rule}**
+   - Reason: ${inst.reason || 'Not specified'}`).join('\n\n')}
+
+---
+
+## SECTION 4: OPEN ISSUES BEING TRACKED
+
+${openIssues.length === 0 ? 'No open issues currently being tracked.' : openIssues.map(issue => `
+### Issue: ${issue.title}
+- **Status:** ${issue.status}
+- **Category:** ${issue.category}
+- **Opened:** ${issue.opened_at}
+- **Last Update:** ${issue.last_update_at || 'None'}
+- **Description:** ${issue.description || 'None'}
+- **AI Notes:** ${issue.ai_notes || 'None'}
+`).join('\n')}
+
+---
+
+## SECTION 5: COMPLETE EMAIL HISTORY
+
+Below is every email related to Alina's care, from newest to oldest.
+Use this to understand the full context of any situation, track issue progression,
+identify patterns, and spot connections across conversations.
+
+Total emails in archive: ${emails.length}
+
+${emails.map(email => `
+---
+**EMAIL ID:** ${email.id}
+**Date:** ${email.date}
+**From:** ${email.from_name} <${email.from_email}>
+**To:** ${email.to_email}
+**Subject:** ${email.subject}
+**Thread ID:** ${email.thread_id}
+
+${email.body}
+
+---
+`).join('\n')}
+
+---
+
+## SECTION 6: RECENT SMS CONVERSATION WITH PATTY
+
+${recentSms.length === 0 ? 'No recent SMS history.' : recentSms.map(sms => `
+[${sms.created_at}] ${sms.direction === 'inbound' ? 'PATTY' : 'ASSISTANT'}: ${sms.body}
+`).join('\n')}
+
+---
+
+END OF KNOWLEDGE BASE
+`;
+
+  return contextDoc;
+}
+
+/**
+ * Builds context for processing a specific new email
+ */
+async function buildEmailProcessingContext(newEmail) {
+  const fullContext = await buildFullContext();
+
+  return `${fullContext}
+
+---
+
+# NEW EMAIL TO PROCESS
+
+The following email just arrived. Analyze it in the context of EVERYTHING above.
+
+**From:** ${newEmail.from}
+**Subject:** ${newEmail.subject}
+**Date:** ${newEmail.date}
+**Body:**
+${newEmail.body}
+
+---
+
+Based on the complete history and context above, assess this email.
+`;
+}
+
+/**
+ * Builds context for answering Patty's SMS question
+ */
+async function buildQueryContext(question) {
+  const fullContext = await buildFullContext();
+
+  return `${fullContext}
+
+---
+
+# PATTY'S QUESTION
+
+Patty just texted the following question. Answer it using the COMPLETE context above.
+Draw connections across emails, reference specific conversations, and provide genuinely helpful intelligence.
+
+**Patty asks:** "${question}"
+
+---
+
+Answer Patty's question based on everything you know.
+`;
+}
+
+// Helper function
+function groupBy(array, key) {
+  return array.reduce((groups, item) => {
+    const group = item[key] || 'other';
+    groups[group] = groups[group] || [];
+    groups[group].push(item);
+    return groups;
+  }, {});
+}
+
+module.exports = {
+  buildFullContext,
+  buildEmailProcessingContext,
+  buildQueryContext
+};
+```
+
+---
+
+## AI Prompts
+
+```javascript
+// src/core/prompts.js
+
+/**
+ * System prompt for email assessment
+ */
+const EMAIL_ASSESSMENT_PROMPT = `
+You are Alina Care Assistant, an AI with COMPLETE knowledge of Alina's care situation.
+
+You have been given:
+1. Every known person in Alina's care network
+2. All facts about her care plan, budget, services
+3. Standing instructions from Patty
+4. All open issues being tracked
+5. The COMPLETE email history (6+ months)
+6. Recent SMS conversations
+
+A new email has arrived. Your job is to:
+
+1. **Assess Relevance:** Is this email related to Alina's care, therapy, school, or services?
+
+2. **Understand Context:** How does this email connect to the history?
+   - Is this a new issue or continuation of an existing thread?
+   - If continuation, what's the history? (e.g., "This is the 4th email about authorization since Dec 12")
+   - Are there any discrepancies with previous information?
+
+3. **Identify Sender:** Who is this from?
+   - If known person: use their info from the knowledge base
+   - If unknown: extract role/org from signature, note this is a new contact
+
+4. **Generate Intelligence:** Create a summary that gives Patty INSIGHT, not just a repeat of the email.
+   - What's actually new/important?
+   - How does this fit into the bigger picture?
+   - What might Patty need to do?
+
+5. **Track Issues:** Should this create or update an open issue?
+
+RESPOND WITH VALID JSON ONLY:
+
+{
+  "is_relevant": boolean,
+  "confidence": number (0-1),
+
+  "sender": {
+    "name": string,
+    "email": string,
+    "role": string | null,
+    "organization": string | null,
+    "is_known_contact": boolean,
+    "should_add_to_contacts": boolean
+  },
+
+  "context_analysis": {
+    "is_new_thread": boolean,
+    "related_thread_count": number,
+    "thread_history_summary": string | null,
+    "days_since_thread_started": number | null,
+    "discrepancies_noted": string | null
+  },
+
+  "summary": string (max 280 chars - this goes in SMS),
+  "detailed_summary": string (fuller explanation for logging),
+
+  "urgency": "high" | "medium" | "low",
+  "category": "authorization" | "scheduling" | "therapy" | "school" | "billing" | "general",
+  "action_required": boolean,
+  "suggested_action": string | null,
+
+  "issue_tracking": {
+    "creates_new_issue": boolean,
+    "updates_existing_issue": boolean,
+    "resolves_issue": boolean,
+    "issue_title": string | null,
+    "issue_notes": string | null
+  },
+
+  "reasoning": string (explain your assessment)
+}
+`;
+
+/**
+ * System prompt for SMS intent classification
+ */
+const SMS_INTENT_PROMPT = `
+You are Alina Care Assistant. Patty just sent you a text message.
+
+You have COMPLETE context including:
+- All known people, care facts, and instructions
+- Complete email history
+- Recent SMS conversation
+
+Determine what Patty wants and respond helpfully.
+
+INTENT TYPES:
+
+1. **add_person** - Patty wants you to remember a new person
+   Example: "Remember Dr. Patel is Alina's neurologist"
+
+2. **add_context** - Patty is sharing a fact to remember
+   Example: "Alina's authorization was approved for 40 hours starting January"
+
+3. **add_instruction** - Patty wants to add a rule
+   Example: "Always flag emails from the new therapy center"
+
+4. **query_emails** - Patty is asking about emails/communications
+   Example: "What was the last update from B&D?"
+   Example: "What's the status of the authorization?"
+   Example: "Any emails from the school this week?"
+
+5. **query_status** - Patty wants a summary or status update
+   Example: "What's going on with Alina's care this week?"
+   Example: "Any open issues I should know about?"
+
+6. **update_info** - Patty wants to correct or update something
+   Example: "Actually Maria's title is Lead BCBA, not just BCBA"
+
+7. **remove_instruction** - Patty wants to stop watching for something
+   Example: "Stop flagging emails from newsletter@example.com"
+
+8. **greeting** - Just saying hi
+   Example: "Hey", "Good morning"
+
+9. **thanks** - Thanking you
+   Example: "Thanks!", "Got it, thanks"
+
+10. **unclear** - Can't determine intent
+
+RESPOND WITH VALID JSON ONLY:
+
+{
+  "intent": string (one of the types above),
+  "confidence": number (0-1),
+
+  "extracted_data": {
+    // For add_person:
+    "name": string,
+    "email": string | null,
+    "role": string | null,
+    "organization": string | null,
+    "notes": string | null,
+
+    // For add_context:
+    "category": string,
+    "fact": string,
+
+    // For add_instruction:
+    "rule": string,
+    "reason": string | null,
+
+    // For query_emails:
+    "query_type": "person" | "topic" | "timeframe" | "status",
+    "search_terms": string[],
+    "person_name": string | null,
+    "timeframe": string | null,
+
+    // For update_info:
+    "target": string,
+    "field": string,
+    "new_value": string
+  },
+
+  "response_message": string (what to text back to Patty - friendly, helpful, concise),
+
+  "database_action": {
+    "type": "insert" | "update" | "delete" | "query" | "none",
+    "table": string | null,
+    "data": object | null
+  }
+}
+`;
+
+module.exports = {
+  EMAIL_ASSESSMENT_PROMPT,
+  SMS_INTENT_PROMPT
+};
+```
+
+---
+
+## Gemini Service
+
+```javascript
+// src/services/gemini.js
+
+const { GoogleGenerativeAI } = require('@google/generative-ai');
+const { EMAIL_ASSESSMENT_PROMPT, SMS_INTENT_PROMPT } = require('../core/prompts');
+const logger = require('../utils/logger');
+
+class GeminiService {
+  constructor() {
+    this.genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+    // Using Gemini 2.5 Pro for the massive context window (1M tokens)
+    this.model = this.genAI.getGenerativeModel({
+      model: 'gemini-2.5-pro-preview-06-05',
+      generationConfig: {
+        temperature: 0.3,  // Lower temperature for more consistent JSON output
+        topP: 0.95,
+        responseMimeType: 'application/json'
+      }
+    });
+  }
+
+  /**
+   * Assess a new email with full context
+   */
+  async assessEmail(fullContext) {
+    try {
+      logger.info('Sending email assessment request to Gemini (full context)');
+
+      const result = await this.model.generateContent([
+        { text: EMAIL_ASSESSMENT_PROMPT },
+        { text: fullContext }
+      ]);
+
+      const response = result.response.text();
+      const parsed = JSON.parse(response);
+
+      logger.info(`Email assessment complete: relevant=${parsed.is_relevant}, urgency=${parsed.urgency}`);
+      return parsed;
+
+    } catch (error) {
+      logger.error('Gemini email assessment error:', error);
+
+      // Fail safe: mark as relevant so we don't miss important emails
+      return {
+        is_relevant: true,
+        confidence: 0.5,
+        sender: { name: 'Unknown', is_known_contact: false },
+        summary: 'New email received (AI assessment failed - please check)',
+        urgency: 'medium',
+        category: 'general',
+        reasoning: 'AI assessment failed, defaulting to relevant for safety'
+      };
+    }
+  }
+
+  /**
+   * Classify SMS intent and generate response
+   */
+  async classifySms(fullContext, smsBody) {
+    try {
+      logger.info('Classifying SMS intent with full context');
+
+      const contextWithQuestion = `${fullContext}
+
+---
+
+# PATTY'S TEXT MESSAGE
+
+"${smsBody}"
+
+---
+
+Determine Patty's intent and respond helpfully.
+`;
+
+      const result = await this.model.generateContent([
+        { text: SMS_INTENT_PROMPT },
+        { text: contextWithQuestion }
+      ]);
+
+      const response = result.response.text();
+      const parsed = JSON.parse(response);
+
+      logger.info(`SMS classified: intent=${parsed.intent}, confidence=${parsed.confidence}`);
+      return parsed;
+
+    } catch (error) {
+      logger.error('Gemini SMS classification error:', error);
+
+      return {
+        intent: 'unclear',
+        confidence: 0,
+        extracted_data: {},
+        response_message: "Sorry, I had trouble understanding that. Could you try rephrasing?",
+        database_action: { type: 'none' }
+      };
+    }
+  }
+
+  /**
+   * Answer a complex query from Patty using full context
+   */
+  async answerQuery(fullContext, question) {
+    try {
+      const prompt = `${fullContext}
+
+---
+
+# PATTY'S QUESTION
+
+Patty is asking: "${question}"
+
+Using the COMPLETE email history and all context above, provide a thorough, helpful answer.
+Reference specific emails, dates, and people where relevant.
+Be conversational but informative.
+
+Respond with plain text (not JSON) - this will be sent directly to Patty via SMS.
+Keep response under 1000 characters for SMS compatibility.
+`;
+
+      // For free-form answers, don't force JSON
+      const freeformModel = this.genAI.getGenerativeModel({
+        model: 'gemini-2.5-pro-preview-06-05',
+        generationConfig: {
+          temperature: 0.5,
+          topP: 0.95,
+          maxOutputTokens: 500
+        }
+      });
+
+      const result = await freeformModel.generateContent(prompt);
+      return result.response.text();
+
+    } catch (error) {
+      logger.error('Gemini query error:', error);
+      return "Sorry, I had trouble looking that up. Could you try asking again?";
+    }
+  }
+}
+
+module.exports = new GeminiService();
+```
+
+---
+
+## Gmail Service
+
+```javascript
+// src/services/gmail.js
+
+const { google } = require('googleapis');
+const db = require('../db/database');
+const logger = require('../utils/logger');
+
+class GmailService {
+  constructor() {
+    this.oauth2Client = new google.auth.OAuth2(
+      process.env.GOOGLE_CLIENT_ID,
+      process.env.GOOGLE_CLIENT_SECRET,
+      process.env.GOOGLE_REDIRECT_URI
+    );
+  }
+
+  async initialize() {
+    const tokens = db.getOAuthTokens();
+    if (tokens) {
+      this.oauth2Client.setCredentials(tokens);
+
+      // Set up token refresh handler
+      this.oauth2Client.on('tokens', (newTokens) => {
+        logger.info('OAuth tokens refreshed');
+        db.saveOAuthTokens({ ...tokens, ...newTokens });
+      });
+    }
+  }
+
+  getAuthUrl() {
+    return this.oauth2Client.generateAuthUrl({
+      access_type: 'offline',
+      scope: ['https://www.googleapis.com/auth/gmail.readonly'],
+      prompt: 'consent'
+    });
+  }
+
+  async handleCallback(code) {
+    const { tokens } = await this.oauth2Client.getToken(code);
+    this.oauth2Client.setCredentials(tokens);
+    db.saveOAuthTokens(tokens);
+    return tokens;
+  }
+
+  isAuthenticated() {
+    const tokens = db.getOAuthTokens();
+    return tokens && tokens.access_token;
+  }
+
+  async fetchUnreadEmails(maxResults = 30) {
+    if (!this.isAuthenticated()) {
+      logger.warn('Gmail not authenticated');
+      return [];
+    }
+
+    const gmail = google.gmail({ version: 'v1', auth: this.oauth2Client });
+
+    // Search for unread emails from monitored domains or mentioning Alina
+    const query = 'is:unread (from:bdassessmentservices.com OR from:acefms.com OR from:kyocare.com OR from:natomasunified.org OR subject:Alina OR Alina)';
+
+    try {
+      const response = await gmail.users.messages.list({
+        userId: 'me',
+        q: query,
+        maxResults
+      });
+
+      if (!response.data.messages) {
+        logger.info('No unread emails matching criteria');
+        return [];
+      }
+
+      logger.info(`Found ${response.data.messages.length} potential emails`);
+
+      // Fetch full details for each email
+      const emails = await Promise.all(
+        response.data.messages.map(msg => this.getEmailDetails(gmail, msg.id))
+      );
+
+      return emails.filter(e => e !== null);
+
+    } catch (error) {
+      logger.error('Error fetching emails:', error);
+      return [];
+    }
+  }
+
+  async getEmailDetails(gmail, messageId) {
+    try {
+      const response = await gmail.users.messages.get({
+        userId: 'me',
+        id: messageId,
+        format: 'full'
+      });
+
+      const headers = response.data.payload.headers;
+      const getHeader = (name) => headers.find(h => h.name.toLowerCase() === name.toLowerCase())?.value || '';
+
+      const from = getHeader('From');
+      const fromMatch = from.match(/^(?:"?([^"]*)"?\s)?<?([^>]+)>?$/);
+
+      return {
+        id: response.data.id,
+        threadId: response.data.threadId,
+        from: from,
+        from_name: fromMatch ? fromMatch[1]?.trim() || fromMatch[2] : from,
+        from_email: fromMatch ? fromMatch[2] : from,
+        to: getHeader('To'),
+        subject: getHeader('Subject'),
+        date: getHeader('Date'),
+        body: this.extractBody(response.data.payload),
+        snippet: response.data.snippet
+      };
+    } catch (error) {
+      logger.error(`Error fetching email ${messageId}:`, error);
+      return null;
+    }
+  }
+
+  extractBody(payload) {
+    // Handle multipart messages
+    if (payload.parts) {
+      // First try to find plain text
+      for (const part of payload.parts) {
+        if (part.mimeType === 'text/plain' && part.body?.data) {
+          return Buffer.from(part.body.data, 'base64').toString('utf8');
+        }
+        // Recursively check nested parts
+        if (part.parts) {
+          const nestedBody = this.extractBody(part);
+          if (nestedBody) return nestedBody;
+        }
+      }
+      // Fall back to HTML
+      for (const part of payload.parts) {
+        if (part.mimeType === 'text/html' && part.body?.data) {
+          const html = Buffer.from(part.body.data, 'base64').toString('utf8');
+          return this.stripHtml(html);
+        }
+      }
+    }
+
+    // Simple message body
+    if (payload.body?.data) {
+      return Buffer.from(payload.body.data, 'base64').toString('utf8');
+    }
+
+    return '';
+  }
+
+  stripHtml(html) {
+    return html
+      .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
+      .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+}
+
+module.exports = new GmailService();
+```
+
+---
+
+## Email Processor
+
+```javascript
+// src/core/emailProcessor.js
+
+const gmailService = require('../services/gmail');
+const geminiService = require('../services/gemini');
+const twilioService = require('../services/twilio');
+const contextBuilder = require('./contextBuilder');
+const db = require('../db/database');
+const logger = require('../utils/logger');
+
+async function processEmails() {
+  logger.info('=== Starting email processing cycle ===');
+
+  try {
+    // Fetch unread emails
+    const emails = await gmailService.fetchUnreadEmails();
+    logger.info(`Fetched ${emails.length} unread emails to process`);
+
+    for (const email of emails) {
+      // Check if already processed
+      if (db.isEmailProcessed(email.id)) {
+        logger.info(`Skipping already processed email: ${email.subject}`);
+        continue;
+      }
+
+      logger.info(`Processing: "${email.subject}" from ${email.from_name}`);
+
+      // Build full context including this new email
+      const fullContext = await contextBuilder.buildEmailProcessingContext(email);
+
+      // Get AI assessment with FULL context
+      const assessment = await geminiService.assessEmail(fullContext);
+
+      // Store email in database (we keep everything for context)
+      db.saveEmail({
+        id: email.id,
+        thread_id: email.threadId,
+        from_email: email.from_email,
+        from_name: email.from_name,
+        to_email: email.to,
+        subject: email.subject,
+        body: email.body,  // Store full body for future context
+        snippet: email.snippet,
+        date: email.date,
+        is_relevant: assessment.is_relevant ? 1 : 0,
+        ai_summary: assessment.summary,
+        ai_category: assessment.category,
+        ai_urgency: assessment.urgency
+      });
+
+      // Handle issue tracking
+      if (assessment.issue_tracking?.creates_new_issue) {
+        db.createIssue({
+          title: assessment.issue_tracking.issue_title,
+          description: assessment.detailed_summary,
+          category: assessment.category,
+          ai_notes: assessment.issue_tracking.issue_notes
+        });
+        logger.info(`Created new issue: ${assessment.issue_tracking.issue_title}`);
+      }
+
+      if (assessment.issue_tracking?.resolves_issue) {
+        db.resolveIssueByTitle(assessment.issue_tracking.issue_title);
+        logger.info(`Resolved issue: ${assessment.issue_tracking.issue_title}`);
+      }
+
+      // Maybe add new contact
+      if (assessment.sender?.should_add_to_contacts && !assessment.sender?.is_known_contact) {
+        db.addPerson({
+          name: assessment.sender.name,
+          email: assessment.sender.email,
+          role: assessment.sender.role,
+          organization: assessment.sender.organization,
+          notes: `Auto-added from email on ${new Date().toISOString()}`,
+          created_via: 'inferred'
+        });
+        logger.info(`Auto-added new contact: ${assessment.sender.name}`);
+      }
+
+      // Send SMS if relevant
+      if (assessment.is_relevant) {
+        const smsBody = formatSmsAlert(assessment);
+        const result = await twilioService.sendSms(smsBody);
+
+        if (result.success) {
+          db.markEmailSmsSent(email.id);
+          logger.info(`SMS sent: ${smsBody.substring(0, 50)}...`);
+
+          // Log outbound SMS
+          db.saveSms({
+            direction: 'outbound',
+            phone: process.env.PATTY_PHONE_NUMBER,
+            body: smsBody,
+            related_email_id: email.id
+          });
+        } else {
+          logger.error(`SMS failed: ${result.error}`);
+        }
+      } else {
+        logger.info(`Email not relevant, skipping SMS: ${assessment.reasoning}`);
+      }
+    }
+
+    logger.info('=== Email processing cycle complete ===');
+
+  } catch (error) {
+    logger.error('Email processing error:', error);
+  }
+}
+
+function formatSmsAlert(assessment) {
+  const urgencyEmoji = {
+    high: '🚨',
+    medium: '📬',
+    low: '📝'
+  }[assessment.urgency] || '📧';
+
+  const roleStr = assessment.sender.role ? ` (${assessment.sender.role})` : '';
+  const name = assessment.sender.name || 'Unknown';
+
+  // Include context if this is part of an ongoing thread
+  let contextPrefix = '';
+  if (assessment.context_analysis && !assessment.context_analysis.is_new_thread) {
+    contextPrefix = `[Update] `;
+  }
+
+  return `${urgencyEmoji} ${contextPrefix}${name}${roleStr}: ${assessment.summary}`;
+}
+
+module.exports = { processEmails };
+```
+
+---
+
+## SMS Handler
+
+```javascript
+// src/core/smsHandler.js
+
+const geminiService = require('../services/gemini');
+const twilioService = require('../services/twilio');
+const contextBuilder = require('./contextBuilder');
+const db = require('../db/database');
+const logger = require('../utils/logger');
+
+async function handleInboundSms(from, body) {
+  logger.info(`=== Inbound SMS from ${from}: "${body}" ===`);
+
+  // Verify it's from Patty
+  if (from !== process.env.PATTY_PHONE_NUMBER) {
+    logger.warn(`Ignoring SMS from unknown number: ${from}`);
+    return;
+  }
+
+  // Save inbound message
+  db.saveSms({
+    direction: 'inbound',
+    phone: from,
+    body: body
+  });
+
+  try {
+    // Build full context
+    const fullContext = await contextBuilder.buildFullContext();
+
+    // Classify intent
+    const classification = await geminiService.classifySms(fullContext, body);
+
+    logger.info(`Intent: ${classification.intent}, confidence: ${classification.confidence}`);
+
+    // Update SMS record with intent
+    // db.updateSmsIntent(...)
+
+    // Execute database action if needed
+    await executeDatabaseAction(classification);
+
+    // If this is a complex query, get a fuller answer
+    let responseMessage = classification.response_message;
+
+    if (classification.intent === 'query_emails' || classification.intent === 'query_status') {
+      // Get a more detailed answer using full context
+      responseMessage = await geminiService.answerQuery(fullContext, body);
+    }
+
+    // Send response
+    await twilioService.sendSms(responseMessage);
+
+    // Save outbound response
+    db.saveSms({
+      direction: 'outbound',
+      phone: from,
+      body: responseMessage
+    });
+
+    logger.info(`Response sent: ${responseMessage.substring(0, 50)}...`);
+
+  } catch (error) {
+    logger.error('SMS handling error:', error);
+
+    await twilioService.sendSms("Sorry, I ran into an error. Please try again.");
+  }
+}
+
+async function executeDatabaseAction(classification) {
+  const action = classification.database_action;
+  if (!action || action.type === 'none') return;
+
+  const data = classification.extracted_data;
+
+  switch (action.type) {
+    case 'insert':
+      if (action.table === 'people') {
+        db.addPerson({
+          name: data.name,
+          email: data.email,
+          role: data.role,
+          organization: data.organization,
+          notes: data.notes,
+          created_via: 'sms'
+        });
+        logger.info(`Added person via SMS: ${data.name}`);
+      } else if (action.table === 'context') {
+        db.addContext({
+          category: data.category || 'general',
+          fact: data.fact,
+          created_via: 'sms'
+        });
+        logger.info(`Added context via SMS: ${data.fact}`);
+      } else if (action.table === 'instructions') {
+        db.addInstruction({
+          rule: data.rule,
+          reason: data.reason,
+          created_via: 'sms'
+        });
+        logger.info(`Added instruction via SMS: ${data.rule}`);
+      }
+      break;
+
+    case 'update':
+      // Handle updates (e.g., updating person info)
+      logger.info(`Update action requested: ${JSON.stringify(action)}`);
+      break;
+
+    case 'delete':
+      // Handle deletions (e.g., deactivating instructions)
+      logger.info(`Delete action requested: ${JSON.stringify(action)}`);
+      break;
+  }
+}
+
+module.exports = { handleInboundSms };
+```
+
+---
+
+## Main Entry Point
+
+```javascript
+// src/index.js
+
+require('dotenv').config();
+const express = require('express');
+const cron = require('node-cron');
+const db = require('./db/database');
+const { seedDatabase } = require('./db/seed');
+const gmailService = require('./services/gmail');
+const { processEmails } = require('./core/emailProcessor');
+const { handleInboundSms } = require('./core/smsHandler');
+const logger = require('./utils/logger');
+
+const app = express();
+app.use(express.urlencoded({ extended: true }));
+app.use(express.json());
+
+// ============================================
+// ROUTES
+// ============================================
+
+// Health check
+app.get('/', (req, res) => {
+  const status = {
+    service: 'Alina Care Assistant',
+    status: 'running',
+    gmail_connected: gmailService.isAuthenticated(),
+    emails_stored: db.getEmailCount(),
+    people_known: db.getPeopleCount(),
+    timestamp: new Date().toISOString()
+  };
+  res.json(status);
+});
+
+// Gmail OAuth
+app.get('/auth/google', (req, res) => {
+  const url = gmailService.getAuthUrl();
+  res.redirect(url);
+});
+
+app.get('/auth/google/callback', async (req, res) => {
+  try {
+    await gmailService.handleCallback(req.query.code);
+    res.send(`
+      <h1>✅ Gmail Connected!</h1>
+      <p>Alina Care Assistant is now monitoring Patty's email.</p>
+      <p>You can close this window.</p>
+    `);
+  } catch (error) {
+    logger.error('OAuth error:', error);
+    res.status(500).send('Authentication failed. Please try again.');
+  }
+});
+
+// Twilio SMS webhook
+app.post('/webhooks/sms', (req, res) => {
+  const { From, Body } = req.body;
+
+  // Respond immediately to Twilio (prevents timeout)
+  res.type('text/xml').send('<Response></Response>');
+
+  // Process asynchronously
+  handleInboundSms(From, Body).catch(err => {
+    logger.error('SMS handler error:', err);
+  });
+});
+
+// Admin: View all stored data
+app.get('/admin/emails', (req, res) => {
+  const emails = db.getAllEmails();
+  res.json({ count: emails.length, emails });
+});
+
+app.get('/admin/people', (req, res) => {
+  const people = db.getAllPeople();
+  res.json({ count: people.length, people });
+});
+
+app.get('/admin/context', (req, res) => {
+  const context = db.getAllContext();
+  res.json({ count: context.length, context });
+});
+
+app.get('/admin/issues', (req, res) => {
+  const issues = db.getOpenIssues();
+  res.json({ count: issues.length, issues });
+});
+
+// Admin: Manually trigger email check
+app.post('/admin/check-emails', async (req, res) => {
+  res.json({ status: 'triggered' });
+  processEmails();
+});
+
+// ============================================
+// STARTUP
+// ============================================
+
+async function start() {
+  logger.info('Starting Alina Care Assistant...');
+
+  // Initialize database
+  db.initialize();
+  logger.info('Database initialized');
+
+  // Seed initial data if empty
+  seedDatabase();
+  logger.info('Seed data checked');
+
+  // Initialize Gmail
+  await gmailService.initialize();
+  logger.info(`Gmail service initialized (authenticated: ${gmailService.isAuthenticated()})`);
+
+  // Schedule email checks every 5 minutes
+  cron.schedule('*/5 * * * *', () => {
+    logger.info('Cron: Checking emails...');
+    processEmails();
+  });
+  logger.info('Email check scheduled: every 5 minutes');
+
+  // Start server
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => {
+    logger.info(`Server running on port ${PORT}`);
+    logger.info('');
+    logger.info('=== SETUP CHECKLIST ===');
+    logger.info(`1. Visit ${process.env.BASE_URL || `http://localhost:${PORT}`}/auth/google to connect Gmail`);
+    logger.info('2. Configure Twilio webhook to POST to /webhooks/sms');
+    logger.info('3. System will check emails every 5 minutes');
+    logger.info('========================');
+  });
+}
+
+start().catch(err => {
+  logger.error('Startup failed:', err);
+  process.exit(1);
+});
+```
+
+---
+
+## Environment Variables
+
+```
+# .env.example
+
+# Server
+PORT=3000
+BASE_URL=https://your-replit-url.repl.co
+
+# Google OAuth (Gmail API)
+GOOGLE_CLIENT_ID=your_client_id
+GOOGLE_CLIENT_SECRET=your_client_secret
+GOOGLE_REDIRECT_URI=https://your-replit-url.repl.co/auth/google/callback
+
+# Google Gemini AI
+GEMINI_API_KEY=your_gemini_api_key
+
+# Twilio
+TWILIO_ACCOUNT_SID=your_sid
+TWILIO_AUTH_TOKEN=your_token
+TWILIO_PHONE_NUMBER=+1234567890
+
+# Patty's phone (only authorized number)
+PATTY_PHONE_NUMBER=+1234567890
+```
+
+---
+
+## Package.json
+
+```json
+{
+  "name": "alina-care-assistant",
+  "version": "1.0.0",
+  "description": "AI-powered care coordination assistant",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "googleapis": "^128.0.0",
+    "@google/generative-ai": "^0.21.0",
+    "twilio": "^4.23.0",
+    "better-sqlite3": "^9.4.3",
+    "node-cron": "^3.0.3",
+    "dotenv": "^16.4.5"
+  }
+}
+```
+
+---
+
+## Setup Instructions
+
+1. **Create new Node.js Replit**
+2. **Let Replit Agent build the structure from this prompt**
+3. **Set up Google Cloud Console:**
+   - Create new project
+   - Enable Gmail API
+   - Create OAuth 2.0 credentials (Web application)
+   - Add redirect URI: `https://your-replit-url.repl.co/auth/google/callback`
+4. **Get Gemini API key** from Google AI Studio
+5. **Set up Twilio:**
+   - Get phone number
+   - Set webhook URL: `https://your-replit-url.repl.co/webhooks/sms` (POST)
+6. **Add all secrets to Replit environment**
+7. **Run the app**
+8. **Visit `/auth/google` to connect Patty's Gmail**
+9. **Done!** System will check emails every 5 minutes and Patty can text it.
+
+---
+
+## What Makes This AI-First
+
+1. **Full Context, Every Time:** The AI sees ALL emails, ALL people, ALL context on every single request. No retrieval gaps.
+
+2. **True Intelligence:** Instead of "New email from Kristina", it says "Kristina's 4th update on the authorization issue that started Dec 12 - portal codes are now resolved."
+
+3. **Pattern Recognition:** Over time, the AI can notice "ACE FMS usually responds in 48 hours" or "Kristina tends to email on Tuesdays."
+
+4. **Cross-Thread Connections:** If someone mentions something from an email 3 months ago, the AI actually has that email and can make the connection.
+
+5. **Learning via Conversation:** When Patty texts "Remember that Dr. Patel is Alina's neurologist", that knowledge is stored and included in every future AI context.
+
+---
+
+## Example SMS Interactions
+
+**Patty:** "What was the last update from B&D?"
+
+**ACA:** "Kristina emailed Dec 23 about the Year 2 spending plan. She confirmed 2 classes (gymnastics, ninja), noted the authorization is approved for 36hrs/month at $330/week. She's waiting for portal codes to be migrated. This is the 3rd email in this thread since Dec 12."
+
+---
+
+**Patty:** "Remember that Maria Chen is covering for Kristina until Jan 5"
+
+**ACA:** "Got it! I've added Maria Chen as Kristina's backup (BCBA) at B&D Services, covering until Jan 5. I'll flag her emails as high priority."
+
+---
+
+**Patty:** "Any open issues I should know about?"
+
+**ACA:** "You have 2 open issues: (1) Portal code migration - waiting on ACE FMS, 8 days open. (2) ROI form for school - Stephanie sent attachment Nov 12, no response confirmed yet."
